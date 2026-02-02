@@ -39,6 +39,7 @@ Automated mail server installer for GCP e2-micro instances.
 Options:
     -d, --domain          Primary domain (e.g., example.com)
     -H, --hostname        Mail hostname (e.g., mail.example.com)
+    -M, --mailbox-subdomain Mailbox subdomain (e.g., webmail)
     -l, --mailgun-login   Mailgun SMTP login
     -p, --mailgun-pass    Mailgun SMTP password
     -m, --mailgun-domain  Mailgun SMTP domain (default: smtp.mailgun.org)
@@ -50,7 +51,7 @@ Options:
 If options are not provided, the script will prompt for values interactively.
 
 Example (non-interactive):
-    $0 -d example.com -H mail.example.com -l postmaster@mg.example.com \\
+    $0 -d example.com -H mail.example.com -M webmail -l postmaster@mg.example.com \\
        -p 'mailgun_password' --db-root-pass 'rootpass' \\
        --db-postfix-pass 'postfixpass' --db-roundcube-pass 'rcpass'
 
@@ -61,6 +62,7 @@ EOF
 # Parse command-line arguments
 CLI_DOMAIN=""
 CLI_HOSTNAME=""
+CLI_MAILBOX_SUBDOMAIN=""
 CLI_MAILGUN_LOGIN=""
 CLI_MAILGUN_PASSWORD=""
 CLI_MAILGUN_DOMAIN=""
@@ -76,6 +78,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -H|--hostname)
             CLI_HOSTNAME="$2"
+            shift 2
+            ;;
+        -M|--mailbox-subdomain)
+            CLI_MAILBOX_SUBDOMAIN="$2"
             shift 2
             ;;
         -l|--mailgun-login)
@@ -120,6 +126,7 @@ if [ -n "$CLI_DOMAIN" ] && [ -n "$CLI_HOSTNAME" ] && [ -n "$CLI_MAILGUN_LOGIN" ]
     NON_INTERACTIVE="true"
     DOMAIN="$CLI_DOMAIN"
     HOSTNAME="$CLI_HOSTNAME"
+    MAILBOX_SUBDOMAIN="${CLI_MAILBOX_SUBDOMAIN:-webmail}"
     MAILGUN_LOGIN="$CLI_MAILGUN_LOGIN"
     MAILGUN_PASSWORD="$CLI_MAILGUN_PASSWORD"
     MAILGUN_DOMAIN="${CLI_MAILGUN_DOMAIN:-smtp.mailgun.org}"
@@ -157,12 +164,18 @@ save_config() {
     cat > "$CONFIG_FILE" <<EOF
 DOMAIN="$DOMAIN"
 HOSTNAME="$HOSTNAME"
+MAILBOX_SUBDOMAIN="$MAILBOX_SUBDOMAIN"
 MAILGUN_LOGIN="$MAILGUN_LOGIN"
 MAILGUN_PASSWORD="$MAILGUN_PASSWORD"
 MAILGUN_DOMAIN="$MAILGUN_DOMAIN"
 DB_ROOT_PASS="$DB_ROOT_PASS"
 DB_POSTFIX_PASS="$DB_POSTFIX_PASS"
 DB_ROUNDCUBE_PASS="$DB_ROUNDCUBE_PASS"
+DB_POSTFIX_USER="$DB_POSTFIX_USER"
+DB_ROUNDCUBE_USER="$DB_ROUNDCUBE_USER"
+POSTFIXADMIN_PATH="$POSTFIXADMIN_PATH"
+POSTFIXADMIN_SETUP_PASSWORD="$POSTFIXADMIN_SETUP_PASSWORD"
+POSTFIXADMIN_SETUP_HASH='$POSTFIXADMIN_SETUP_HASH'
 EOF
     chmod 600 "$CONFIG_FILE"
 }
@@ -182,6 +195,7 @@ if [ "$NON_INTERACTIVE" = "true" ]; then
     echo -e "${GREEN}>> Using command-line provided configuration:${NC}"
     echo -e "   Domain: $DOMAIN"
     echo -e "   Hostname: $HOSTNAME"
+    echo -e "   Mailbox Subdomain: $MAILBOX_SUBDOMAIN"
     echo -e "   Mailgun Login: $MAILGUN_LOGIN"
     echo -e "   Mailgun Domain: $MAILGUN_DOMAIN"
     save_config
@@ -189,6 +203,7 @@ elif load_config; then
     echo -e "${GREEN}>> Found existing configuration. Using saved values.${NC}"
     echo -e "   Domain: $DOMAIN"
     echo -e "   Hostname: $HOSTNAME"
+    echo -e "   Mailbox Subdomain: $MAILBOX_SUBDOMAIN"
     echo -e "   Mailgun Login: $MAILGUN_LOGIN"
     echo -e "   Mailgun Domain: $MAILGUN_DOMAIN"
     read -p "Use these settings? (Y/n): " USE_SAVED
@@ -202,19 +217,46 @@ if [ "$NON_INTERACTIVE" != "true" ] && ! load_config; then
     echo -e "${YELLOW}>> Configuration Parameters Required:${NC}"
     read -p "1. Primary Domain (e.g., example.com): " DOMAIN
     read -p "2. Mail Hostname (e.g., mail.example.com): " HOSTNAME
-    read -p "3. Mailgun SMTP Login (e.g., postmaster@mg.example.com): " MAILGUN_LOGIN
-    read -s -p "4. Mailgun SMTP Password: " MAILGUN_PASSWORD
+    read -p "3. Mailbox Subdomain (e.g., webmail) [webmail]: " MAILBOX_SUBDOMAIN
+    MAILBOX_SUBDOMAIN=${MAILBOX_SUBDOMAIN:-webmail}
+    read -p "4. Mailgun SMTP Login (e.g., postmaster@mg.example.com): " MAILGUN_LOGIN
+    read -s -p "5. Mailgun SMTP Password: " MAILGUN_PASSWORD
     echo ""
-    read -p "5. Mailgun SMTP Domain (smtp.mailgun.org for US, smtp.eu.mailgun.org for EU): " MAILGUN_DOMAIN
+    read -p "6. Mailgun SMTP Domain (smtp.mailgun.org for US, smtp.eu.mailgun.org for EU): " MAILGUN_DOMAIN
     MAILGUN_DOMAIN=${MAILGUN_DOMAIN:-smtp.mailgun.org}
-    read -s -p "6. Create PostgreSQL 'postgres' Root Password: " DB_ROOT_PASS
+    read -s -p "7. Create PostgreSQL 'postgres' Root Password: " DB_ROOT_PASS
     echo ""
-    read -s -p "7. Create 'postfix' DB User Password: " DB_POSTFIX_PASS
+    read -s -p "8. Create 'postfix' DB User Password: " DB_POSTFIX_PASS
     echo ""
-    read -s -p "8. Create 'roundcube' DB User Password: " DB_ROUNDCUBE_PASS
+    read -s -p "9. Create 'roundcube' DB User Password: " DB_ROUNDCUBE_PASS
     echo ""
     save_config
 fi
+
+# ------------------------------------------------------------------------------
+# 1b. GENERATE SECRETS
+# ------------------------------------------------------------------------------
+if [ -z "$DB_POSTFIX_USER" ]; then
+    SUFFIX=$(openssl rand -hex 4)
+    DB_POSTFIX_USER="postfix_$SUFFIX"
+fi
+if [ -z "$DB_ROUNDCUBE_USER" ]; then
+    SUFFIX=$(openssl rand -hex 4)
+    DB_ROUNDCUBE_USER="roundcube_$SUFFIX"
+fi
+if [ -z "$POSTFIXADMIN_PATH" ]; then
+    POSTFIXADMIN_PATH=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9')
+fi
+if [ -z "$POSTFIXADMIN_SETUP_PASSWORD" ]; then
+    POSTFIXADMIN_SETUP_PASSWORD=$(openssl rand -base64 12)
+fi
+
+# Save config again with generated secrets
+save_config
+
+# Derived variables
+MAILBOX_FQDN="${MAILBOX_SUBDOMAIN}.${DOMAIN}"
+
 
 # ------------------------------------------------------------------------------
 # 2. SYSTEM HARDENING & SWAP ALLOCATION
@@ -272,6 +314,14 @@ if ! skip_if_done "postgresql_install"; then
     echo -e "${YELLOW}>> Installing PostgreSQL...${NC}"
     apt-get install -y postgresql postgresql-contrib
 
+    # Ensure PostgreSQL listens only on localhost
+    # Default is usually localhost, but we enforce it
+    sed -i "s/#listen_addresses = 'localhost'/listen_addresses = 'localhost'/" /etc/postgresql/*/main/postgresql.conf
+    # If it was set to *, change it back to localhost
+    sed -i "s/listen_addresses = '*'/listen_addresses = 'localhost'/" /etc/postgresql/*/main/postgresql.conf
+    
+    systemctl restart postgresql
+
     mark_checkpoint "postgresql_install"
 fi
 
@@ -280,12 +330,12 @@ if ! skip_if_done "postgresql_setup"; then
     
     # Set postgres password and create databases/users (ignore errors if already exist)
     sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '$DB_ROOT_PASS';" || true
-    sudo -u postgres psql -c "CREATE USER postfix WITH PASSWORD '$DB_POSTFIX_PASS';" 2>/dev/null || \
-        sudo -u postgres psql -c "ALTER USER postfix WITH PASSWORD '$DB_POSTFIX_PASS';"
-    sudo -u postgres psql -c "CREATE DATABASE postfix OWNER postfix;" 2>/dev/null || true
-    sudo -u postgres psql -c "CREATE USER roundcube WITH PASSWORD '$DB_ROUNDCUBE_PASS';" 2>/dev/null || \
-        sudo -u postgres psql -c "ALTER USER roundcube WITH PASSWORD '$DB_ROUNDCUBE_PASS';"
-    sudo -u postgres psql -c "CREATE DATABASE roundcube OWNER roundcube;" 2>/dev/null || true
+    sudo -u postgres psql -c "CREATE USER $DB_POSTFIX_USER WITH PASSWORD '$DB_POSTFIX_PASS';" 2>/dev/null || \
+        sudo -u postgres psql -c "ALTER USER $DB_POSTFIX_USER WITH PASSWORD '$DB_POSTFIX_PASS';"
+    sudo -u postgres psql -c "CREATE DATABASE postfix OWNER $DB_POSTFIX_USER;" 2>/dev/null || true
+    sudo -u postgres psql -c "CREATE USER $DB_ROUNDCUBE_USER WITH PASSWORD '$DB_ROUNDCUBE_PASS';" 2>/dev/null || \
+        sudo -u postgres psql -c "ALTER USER $DB_ROUNDCUBE_USER WITH PASSWORD '$DB_ROUNDCUBE_PASS';"
+    sudo -u postgres psql -c "CREATE DATABASE roundcube OWNER $DB_ROUNDCUBE_USER;" 2>/dev/null || true
 
     mark_checkpoint "postgresql_setup"
 fi
@@ -350,9 +400,7 @@ fi
 # ------------------------------------------------------------------------------
 # 5. SSL CERTIFICATES
 # ------------------------------------------------------------------------------
-# Calculate admin hostname for SSL certificate
-
-ADMIN_HOSTNAME="admin.$HOSTNAME"
+# Calculate mailbox hostname for SSL certificate
 
 if ! skip_if_done "ssl_certificate"; then
     echo -e "${YELLOW}>> Obtaining SSL Certificate for $HOSTNAME...${NC}"
@@ -369,19 +417,19 @@ if ! skip_if_done "ssl_certificate"; then
     mark_checkpoint "ssl_certificate"
 fi
 
-if ! skip_if_done "ssl_certificate_admin"; then
-    echo -e "${YELLOW}>> Obtaining SSL Certificate for $ADMIN_HOSTNAME...${NC}"
+if ! skip_if_done "ssl_certificate_mailbox"; then
+    echo -e "${YELLOW}>> Obtaining SSL Certificate for $MAILBOX_FQDN...${NC}"
     
-    # Check if certificate already exists for admin hostname
-    if [ -d "/etc/letsencrypt/live/$ADMIN_HOSTNAME" ]; then
-        echo -e "${GREEN}>> SSL certificate already exists for $ADMIN_HOSTNAME${NC}"
+    # Check if certificate already exists for mailbox hostname
+    if [ -d "/etc/letsencrypt/live/$MAILBOX_FQDN" ]; then
+        echo -e "${GREEN}>> SSL certificate already exists for $MAILBOX_FQDN${NC}"
     else
         systemctl stop nginx || true
-        certbot certonly --standalone -d "$ADMIN_HOSTNAME" --email "admin@$DOMAIN" --agree-tos --non-interactive
+        certbot certonly --standalone -d "$MAILBOX_FQDN" --email "admin@$DOMAIN" --agree-tos --non-interactive
         systemctl start nginx || true
     fi
 
-    mark_checkpoint "ssl_certificate_admin"
+    mark_checkpoint "ssl_certificate_mailbox"
 fi
 
 # ------------------------------------------------------------------------------
@@ -442,7 +490,7 @@ EOF
 
     # PostgreSQL Map Files
     cat > /etc/postfix/pgsql_virtual_domains_maps.cf <<EOF
-user = postfix
+user = $DB_POSTFIX_USER
 password = $DB_POSTFIX_PASS
 hosts = 127.0.0.1
 dbname = postfix
@@ -450,7 +498,7 @@ query = SELECT domain FROM domain WHERE domain='%s' AND active = '1'
 EOF
 
     cat > /etc/postfix/pgsql_virtual_mailbox_maps.cf <<EOF
-user = postfix
+user = $DB_POSTFIX_USER
 password = $DB_POSTFIX_PASS
 hosts = 127.0.0.1
 dbname = postfix
@@ -458,7 +506,7 @@ query = SELECT maildir FROM mailbox WHERE username='%s' AND active = '1'
 EOF
 
     cat > /etc/postfix/pgsql_virtual_alias_maps.cf <<EOF
-user = postfix
+user = $DB_POSTFIX_USER
 password = $DB_POSTFIX_PASS
 hosts = 127.0.0.1
 dbname = postfix
@@ -532,7 +580,7 @@ sql_driver = pgsql
 
 pgsql localhost {
   parameters {
-    user = postfix
+    user = $DB_POSTFIX_USER
     # You can also set up non-password authentication by modifying PostgreSQL's
     # pg_hba.conf
     password = $DB_POSTFIX_PASS
@@ -633,13 +681,19 @@ if ! skip_if_done "postfixadmin_install"; then
         rm -rf "$POSTFIXADMIN_PUBLIC_LINK"
         ln -sf "$POSTFIXADMIN_INSTALL_DIR/public" "$POSTFIXADMIN_PUBLIC_LINK"
         
+        # Generate setup password hash
+        if [ -z "$POSTFIXADMIN_SETUP_HASH" ]; then
+             POSTFIXADMIN_SETUP_HASH=$(php -r "echo password_hash('$POSTFIXADMIN_SETUP_PASSWORD', PASSWORD_DEFAULT);")
+        fi
+
         # Create configuration file
         cat > config.local.php <<EOF
 <?php
 \$CONF['configured'] = true;
+\$CONF['setup_password'] = '$POSTFIXADMIN_SETUP_HASH';
 \$CONF['database_type'] = 'pgsql';
 \$CONF['database_host'] = 'localhost';
-\$CONF['database_user'] = 'postfix';
+\$CONF['database_user'] = '$DB_POSTFIX_USER';
 \$CONF['database_password'] = '$DB_POSTFIX_PASS';
 \$CONF['database_name'] = 'postfix';
 \$CONF['encrypt'] = 'dovecot:SHA512-CRYPT';
@@ -698,7 +752,7 @@ if ! skip_if_done "roundcube_install"; then
         DES_KEY=$(openssl rand -base64 24)
         cat > /var/www/mail/config/config.inc.php <<EOF
 <?php
-\$config['db_dsnw'] = 'pgsql://roundcube:$DB_ROUNDCUBE_PASS@localhost/roundcube';
+\$config['db_dsnw'] = 'pgsql://$DB_ROUNDCUBE_USER:$DB_ROUNDCUBE_PASS@localhost/roundcube';
 // Use actual hostname for IMAP/SMTP to match SSL certificate
 \$config['imap_host'] = 'ssl://$HOSTNAME:993';
 \$config['smtp_host'] = 'tls://$HOSTNAME:587';
@@ -726,20 +780,20 @@ if ! skip_if_done "nginx_vhosts"; then
         PHP_FPM_SOCK="/var/run/php/php-fpm.sock"
     fi
 
-    # Roundcube virtual server (main hostname)
+    # Roundcube virtual server (mailbox hostname)
     cat > /etc/nginx/sites-available/roundcube <<EOF
 server {
     listen 80;
-    server_name $HOSTNAME;
+    server_name $MAILBOX_FQDN;
     return 301 https://\$server_name\$request_uri;
 }
 
 server {
     listen 443 ssl http2;
-    server_name $HOSTNAME;
+    server_name $MAILBOX_FQDN;
 
-    ssl_certificate /etc/letsencrypt/live/$HOSTNAME/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$HOSTNAME/privkey.pem;
+    ssl_certificate /etc/letsencrypt/live/$MAILBOX_FQDN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$MAILBOX_FQDN/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_ciphers HIGH:!aNULL:!MD5;
 
@@ -767,38 +821,44 @@ server {
 }
 EOF
 
-    # PostfixAdmin virtual server (admin.$BASE_DOMAIN)
-    # BASE_DOMAIN and ADMIN_HOSTNAME already calculated in SSL section
-
+    # PostfixAdmin virtual server (hostname/secret_path)
     cat > /etc/nginx/sites-available/postfixadmin <<EOF
 server {
     listen 80;
-    server_name $ADMIN_HOSTNAME;
+    server_name $HOSTNAME;
     return 301 https://\$server_name\$request_uri;
 }
 
 server {
     listen 443 ssl http2;
-    server_name $ADMIN_HOSTNAME;
+    server_name $HOSTNAME;
 
-    ssl_certificate /etc/letsencrypt/live/$ADMIN_HOSTNAME/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$ADMIN_HOSTNAME/privkey.pem;
+    ssl_certificate /etc/letsencrypt/live/$HOSTNAME/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$HOSTNAME/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_ciphers HIGH:!aNULL:!MD5;
 
-    # Symlink /var/www/postfixadmin -> /usr/local/postfixadmin/public
-    root /var/www/postfixadmin;
-    index index.php index.html;
-
-    location / {
-        try_files \$uri \$uri/ /index.php?\$args;
+    # Root redirects to mailbox
+    location = / {
+        return 301 https://$MAILBOX_FQDN;
     }
 
-    location ~ \.php\$ {
-        include snippets/fastcgi-php.conf;
-        fastcgi_pass unix:$PHP_FPM_SOCK;
-        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
-        include fastcgi_params;
+    # PostfixAdmin served at secret path
+    location /$POSTFIXADMIN_PATH {
+        alias /var/www/postfixadmin;
+        index index.php index.html;
+
+        if (!-e \$request_filename) {
+            rewrite ^/$POSTFIXADMIN_PATH/(.+)\$ /$POSTFIXADMIN_PATH/index.php?\$1 last;
+        }
+
+        location ~ \.php\$ {
+            if (!-f \$request_filename) { return 404; }
+            include snippets/fastcgi-php.conf;
+            fastcgi_pass unix:$PHP_FPM_SOCK;
+            fastcgi_param SCRIPT_FILENAME \$request_filename;
+            include fastcgi_params;
+        }
     }
 
     location ~ /\. {
@@ -878,17 +938,32 @@ if ! skip_if_done "services_restart"; then
     mark_checkpoint "services_restart"
 fi
 
-# BASE_DOMAIN and ADMIN_HOSTNAME already calculated in SSL section
-
 echo -e "${GREEN}================================================================${NC}"
 echo -e "${GREEN} DEPLOYMENT COMPLETE (PostgreSQL Version 3) ${NC}"
 echo -e "${GREEN}================================================================${NC}"
-echo -e "1. PostfixAdmin: https://$ADMIN_HOSTNAME/setup.php"
-echo -e "2. Webmail: https://$HOSTNAME"
-echo ""
+echo -e ""
+echo -e "${CYAN}URLS:${NC}"
+echo -e "  PostfixAdmin:    https://$HOSTNAME/$POSTFIXADMIN_PATH"
+echo -e "  Webmail:         https://$MAILBOX_FQDN"
+echo -e ""
+echo -e "${CYAN}CREDENTIALS:${NC}"
+echo -e "  PostfixAdmin Setup Password: $POSTFIXADMIN_SETUP_PASSWORD"
+echo -e "  DB Root User:                postgres"
+echo -e "  DB Root Password:            $DB_ROOT_PASS"
+echo -e "  DB Postfix User:             $DB_POSTFIX_USER"
+echo -e "  DB Postfix Password:         $DB_POSTFIX_PASS"
+echo -e "  DB Roundcube User:           $DB_ROUNDCUBE_USER"
+echo -e "  DB Roundcube Password:       $DB_ROUNDCUBE_PASS"
+echo -e ""
+echo -e "${CYAN}CONFIGURATION:${NC}"
+echo -e "  Mailgun Login:    $MAILGUN_LOGIN"
+echo -e "  Mailgun Domain:   $MAILGUN_DOMAIN"
+echo -e "  Hostname:         $HOSTNAME"
+echo -e "  Mailbox FQDN:     $MAILBOX_FQDN"
+echo -e ""
 echo -e "${YELLOW}Note: DNS A records must exist for both hostnames before running this script:${NC}"
 echo -e "  - $HOSTNAME"
-echo -e "  - $ADMIN_HOSTNAME"
+echo -e "  - $MAILBOX_FQDN"
 echo ""
 echo -e "${YELLOW}SSL certificates have been automatically obtained via Let's Encrypt.${NC}"
 echo ""

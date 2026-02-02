@@ -85,12 +85,14 @@ Required Arguments:
     -d, --domain        Main domain name (e.g., example.com)
 
 Optional Arguments:
+    -m, --mailbox       Mailbox subdomain (default: webmail)
     -z, --zone-name     DNS zone name (default: domain with dots replaced by dashes)
     --skip-setup        Skip automatic mail server setup (only create instance)
     --help              Show this help message
 
 Example:
     $0 -h mail -d example.com
+    $0 -h mail -d example.com -m webmail
     $0 -h mail -d example.com -z my-custom-zone
     $0 -h mail -d example.com --skip-setup
 
@@ -105,12 +107,13 @@ Instance Specifications:
 
 DNS Configuration:
     - Creates A record for <hostname>.<domain>
-    - Creates A record for admin.<hostname>.<domain>
+    - Creates A record for <mailbox>.<domain>
+    - Creates MX record for <hostname>.<domain>
     - Static IP named: static-ip-<hostname>
 
 Mail Server Setup:
     After instance creation, the script will automatically:
-    - Upload and run setup.sh on the instance
+    - Upload and run $SETUP_SCRIPT on the instance
     - Configure Postfix, Dovecot, PostgreSQL, Nginx
     - Set up SSL certificates via Let's Encrypt
     - Install Roundcube webmail and PostfixAdmin
@@ -122,8 +125,10 @@ EOF
 # Parse arguments
 HOSTNAME=""
 DOMAIN=""
+MAILBOX_SUBDOMAIN="webmail"
 DNS_ZONE_NAME=""
 SKIP_SETUP="false"
+SETUP_SCRIPT="setup-debian-13-trixie.sh"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -133,6 +138,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -d|--domain)
             DOMAIN="$2"
+            shift 2
+            ;;
+        -m|--mailbox)
+            MAILBOX_SUBDOMAIN="$2"
             shift 2
             ;;
         -z|--zone-name)
@@ -171,7 +180,7 @@ fi
 
 # Derived variables
 FQDN="${HOSTNAME}.${DOMAIN}"
-ADMIN_FQDN="admin.${HOSTNAME}.${DOMAIN}"
+MAILBOX_FQDN="${MAILBOX_SUBDOMAIN}.${DOMAIN}"
 STATIC_IP_NAME="static-ip-${HOSTNAME}"
 REGION="us-central1"
 MACHINE_TYPE="e2-micro"
@@ -194,7 +203,7 @@ echo -e "Configuration:"
 echo -e "  Hostname:        ${CYAN}$HOSTNAME${NC}"
 echo -e "  Domain:          ${CYAN}$DOMAIN${NC}"
 echo -e "  FQDN:            ${CYAN}$FQDN${NC}"
-echo -e "  Admin FQDN:      ${CYAN}$ADMIN_FQDN${NC}"
+echo -e "  Mailbox FQDN:    ${CYAN}$MAILBOX_FQDN${NC}"
 echo -e "  DNS Zone:        ${CYAN}$DNS_ZONE_NAME${NC}"
 echo -e "  Static IP Name:  ${CYAN}$STATIC_IP_NAME${NC}"
 echo -e "  Region:          ${CYAN}$REGION${NC}"
@@ -491,31 +500,58 @@ gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME" 2>/dev/null |
 
 print_success "DNS A record created for $FQDN -> $STATIC_IP"
 
-print_step "Creating DNS A record for $ADMIN_FQDN..."
+print_step "Creating DNS A record for $MAILBOX_FQDN..."
 
-# Start a new transaction for admin record
+# Start a new transaction for mailbox record
 gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME" 2>/dev/null || true
 
-# Check if admin record already exists and remove it
-EXISTING_ADMIN_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${ADMIN_FQDN}." --type=A --format="value(rrdatas)" 2>/dev/null || true)
-if [ -n "$EXISTING_ADMIN_RECORD" ]; then
-    print_warning "Removing existing A record for $ADMIN_FQDN"
-    gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${ADMIN_FQDN}." --type=A --ttl=300 "$EXISTING_ADMIN_RECORD" 2>/dev/null || true
+# Check if mailbox record already exists and remove it
+EXISTING_MAILBOX_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --format="value(rrdatas)" 2>/dev/null || true)
+if [ -n "$EXISTING_MAILBOX_RECORD" ]; then
+    print_warning "Removing existing A record for $MAILBOX_FQDN"
+    gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --ttl=300 "$EXISTING_MAILBOX_RECORD" 2>/dev/null || true
 fi
 
-# Add the admin record
-gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${ADMIN_FQDN}." --type=A --ttl=300 "$STATIC_IP" 2>/dev/null || {
+# Add the mailbox record
+gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --ttl=300 "$STATIC_IP" 2>/dev/null || {
     gcloud dns record-sets transaction abort --zone="$DNS_ZONE_NAME" 2>/dev/null || true
     # Try direct creation
-    gcloud dns record-sets create "${ADMIN_FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" 2>/dev/null || {
-        print_warning "Could not create A record for $ADMIN_FQDN. It may already exist."
+    gcloud dns record-sets create "${MAILBOX_FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" 2>/dev/null || {
+        print_warning "Could not create A record for $MAILBOX_FQDN. It may already exist."
     }
 }
 
 # Execute the transaction
 gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME" 2>/dev/null || true
 
-print_success "DNS A record created for $ADMIN_FQDN -> $STATIC_IP"
+print_success "DNS A record created for $MAILBOX_FQDN -> $STATIC_IP"
+
+print_step "Creating DNS MX record for $DOMAIN..."
+
+# Start a new transaction for MX record
+gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME" 2>/dev/null || true
+
+# Check if MX record already exists and remove it
+EXISTING_MX_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --format="value(rrdatas)" 2>/dev/null || true)
+if [ -n "$EXISTING_MX_RECORD" ]; then
+    print_warning "Removing existing MX record for $DOMAIN"
+    # MX records format: "PRIORITY HOSTNAME."
+    gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --ttl=300 "$EXISTING_MX_RECORD" 2>/dev/null || true
+fi
+
+# Add the MX record
+gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --ttl=300 "10 ${FQDN}." 2>/dev/null || {
+    gcloud dns record-sets transaction abort --zone="$DNS_ZONE_NAME" 2>/dev/null || true
+    # Try direct creation
+    gcloud dns record-sets create "${DOMAIN}." --zone="$DNS_ZONE_NAME" --type=MX --ttl=300 --rrdatas="10 ${FQDN}." 2>/dev/null || {
+        print_warning "Could not create MX record for $DOMAIN. It may already exist."
+    }
+}
+
+# Execute the transaction
+gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME" 2>/dev/null || true
+
+print_success "DNS MX record created for $DOMAIN -> 10 $FQDN"
 
 # ------------------------------------------------------------------------------
 # STEP 10: RUN MAIL SERVER SETUP (if not skipping)
@@ -543,26 +579,27 @@ if [ "$SKIP_SETUP" != "true" ]; then
     
     if [ $RETRY_COUNT -eq $MAX_RETRIES ]; then
         print_error "Could not establish SSH connection after $MAX_RETRIES attempts"
-        print_warning "You can manually run setup.sh later using:"
+        print_warning "You can manually run $SETUP_SCRIPT later using:"
         echo -e "  ${CYAN}gcloud compute ssh $HOSTNAME --zone=$ZONE${NC}"
-        echo -e "  ${CYAN}sudo bash setup.sh${NC}"
+        echo -e "  ${CYAN}sudo bash $SETUP_SCRIPT${NC}"
     else
         # Get the directory where this script is located
         SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
         
-        print_step "Uploading setup.sh to instance..."
-        gcloud compute scp "$SCRIPT_DIR/setup.sh" "$HOSTNAME:/tmp/setup.sh" --zone="$ZONE"
+        print_step "Uploading $SETUP_SCRIPT to instance..."
+        gcloud compute scp "$SCRIPT_DIR/$SETUP_SCRIPT" "$HOSTNAME:/tmp/$SETUP_SCRIPT" --zone="$ZONE"
         
-        print_success "setup.sh uploaded to instance"
+        print_success "$SETUP_SCRIPT uploaded to instance"
         
         print_step "Running mail server setup on instance..."
         echo -e "${YELLOW}This may take 15-30 minutes. Please wait...${NC}"
         echo ""
         
-        # Run setup.sh with all parameters
-        gcloud compute ssh "$HOSTNAME" --zone="$ZONE" --command="sudo bash /tmp/setup.sh \
+        # Run $SETUP_SCRIPT with all parameters
+        gcloud compute ssh "$HOSTNAME" --zone="$ZONE" --command="sudo bash /tmp/$SETUP_SCRIPT \
             --domain '$DOMAIN' \
             --hostname '$FQDN' \
+            --mailbox-subdomain '$MAILBOX_SUBDOMAIN' \
             --mailgun-login '$MAILGUN_LOGIN' \
             --mailgun-pass '$MAILGUN_PASSWORD' \
             --mailgun-domain '$MAILGUN_DOMAIN' \
@@ -575,7 +612,7 @@ if [ "$SKIP_SETUP" != "true" ]; then
             print_success "Mail server setup completed successfully!"
         else
             print_error "Mail server setup encountered errors"
-            print_warning "You can SSH into the instance and check logs or re-run setup.sh"
+            print_warning "You can SSH into the instance and check logs or re-run $SETUP_SCRIPT"
         fi
     fi
 fi
@@ -596,6 +633,7 @@ echo ""
 echo -e "  ${CYAN}Instance Details:${NC}"
 echo -e "    Name:              $HOSTNAME"
 echo -e "    FQDN:              $FQDN"
+echo -e "    Mailbox FQDN:      $MAILBOX_FQDN"
 echo -e "    Zone:              $ZONE"
 echo -e "    Machine Type:      $MACHINE_TYPE"
 echo -e "    OS:                Debian 13 (Trixie) x86-64"
@@ -648,7 +686,7 @@ elif [ "$SKIP_SETUP" = "true" ]; then
     echo -e "     ${CYAN}gcloud compute ssh $HOSTNAME --zone=$ZONE${NC}"
     echo ""
     echo -e "  2. Run the mail server setup script:"
-    echo -e "     ${CYAN}sudo bash setup.sh${NC}"
+    echo -e "     ${CYAN}sudo bash $SETUP_SCRIPT${NC}"
     echo ""
     echo -e "  3. Configure reverse DNS (PTR record) for $STATIC_IP"
     echo -e "     This requires setting up PTR record in GCP Console or via support."
@@ -659,7 +697,7 @@ else
     echo -e "     ${CYAN}gcloud compute ssh $HOSTNAME --zone=$ZONE${NC}"
     echo ""
     echo -e "  2. Re-run the mail server setup script if needed:"
-    echo -e "     ${CYAN}sudo bash /tmp/setup.sh${NC}"
+    echo -e "     ${CYAN}sudo bash /tmp/$SETUP_SCRIPT${NC}"
     echo ""
     echo -e "  3. Configure reverse DNS (PTR record) for $STATIC_IP"
     echo -e "     This requires setting up PTR record in GCP Console or via support."
