@@ -314,14 +314,6 @@ if ! skip_if_done "postgresql_install"; then
     echo -e "${YELLOW}>> Installing PostgreSQL...${NC}"
     apt-get install -y postgresql postgresql-contrib
 
-    # Ensure PostgreSQL listens only on localhost
-    # Default is usually localhost, but we enforce it
-    sed -i "s/#listen_addresses = 'localhost'/listen_addresses = 'localhost'/" /etc/postgresql/*/main/postgresql.conf
-    # If it was set to *, change it back to localhost
-    sed -i "s/listen_addresses = '*'/listen_addresses = 'localhost'/" /etc/postgresql/*/main/postgresql.conf
-    
-    systemctl restart postgresql
-
     mark_checkpoint "postgresql_install"
 fi
 
@@ -601,7 +593,7 @@ userdb sql {
   iterate_query = SELECT username FROM mailbox WHERE active = TRUE
 }
 EOF
-    chmod 600 /etc/dovecot/conf.d/auth-sql.conf.ext
+    chmod 644 /etc/dovecot/conf.d/auth-sql.conf.ext
 
     # Ensure Postfix private directory exists for Dovecot sockets
     mkdir -p /var/spool/postfix/private
@@ -746,8 +738,8 @@ if ! skip_if_done "roundcube_install"; then
 
         # Grant permissions to roundcube user on all tables and sequences
         # (Schema is imported as postgres user, so tables are owned by postgres)
-        sudo -u postgres psql -d roundcube -c "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO roundcube;"
-        sudo -u postgres psql -d roundcube -c "GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO roundcube;"
+        sudo -u postgres psql -d roundcube -c "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO $DB_ROUNDCUBE_USER;"
+        sudo -u postgres psql -d roundcube -c "GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO $DB_ROUNDCUBE_USER;"
 
         DES_KEY=$(openssl rand -base64 24)
         cat > /var/www/mail/config/config.inc.php <<EOF
@@ -958,6 +950,7 @@ echo -e ""
 echo -e "${CYAN}CONFIGURATION:${NC}"
 echo -e "  Mailgun Login:    $MAILGUN_LOGIN"
 echo -e "  Mailgun Domain:   $MAILGUN_DOMAIN"
+echo -e "  Mailgun Password: $MAILGUN_PASSWORD"
 echo -e "  Hostname:         $HOSTNAME"
 echo -e "  Mailbox FQDN:     $MAILBOX_FQDN"
 echo -e ""

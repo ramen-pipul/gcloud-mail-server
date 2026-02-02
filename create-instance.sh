@@ -476,82 +476,109 @@ print_header "Step 9: Configuring DNS Records"
 
 print_step "Creating DNS A record for $FQDN..."
 
-# Start a DNS transaction
-gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME" 2>/dev/null || true
-
-# Check if record already exists and remove it
-EXISTING_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --format="value(rrdatas)" 2>/dev/null || true)
-if [ -n "$EXISTING_RECORD" ]; then
-    print_warning "Removing existing A record for $FQDN"
-    gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --ttl=300 "$EXISTING_RECORD" 2>/dev/null || true
+# Clean up any stale transaction file
+if [ -f "transaction.yaml" ]; then
+    print_warning "Removing stale transaction.yaml"
+    rm -f transaction.yaml
 fi
 
-# Add the new record
-gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --ttl=300 "$STATIC_IP" 2>/dev/null || {
-    gcloud dns record-sets transaction abort --zone="$DNS_ZONE_NAME" 2>/dev/null || true
-    # Try direct creation
-    gcloud dns record-sets create "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" 2>/dev/null || {
-        print_warning "Could not create A record for $FQDN. It may already exist."
-    }
-}
+# Abort any pending transaction on the server (ignore error if none exists)
+gcloud dns record-sets transaction abort --zone="$DNS_ZONE_NAME" 2>/dev/null || true
 
-# Execute the transaction
-gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME" 2>/dev/null || true
+# Start a DNS transaction
+if ! gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME"; then
+    print_error "Failed to start DNS transaction. Trying direct creation..."
+    
+    # Fallback to direct creation if transaction fails
+    gcloud dns record-sets create "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" || \
+    gcloud dns record-sets update "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP"
+else
+    # Check if record already exists and remove it
+    EXISTING_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --format="value(rrdatas)" 2>/dev/null || true)
+    if [ -n "$EXISTING_RECORD" ]; then
+        print_warning "Removing existing A record for $FQDN"
+        gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --ttl=300 "$EXISTING_RECORD"
+    fi
 
-print_success "DNS A record created for $FQDN -> $STATIC_IP"
+    # Add the new record
+    gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --ttl=300 "$STATIC_IP"
+
+    # Execute the transaction
+    if ! gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME"; then
+        print_error "DNS transaction failed. Attempting direct creation..."
+        rm -f transaction.yaml
+        gcloud dns record-sets create "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" || \
+        gcloud dns record-sets update "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP"
+    fi
+fi
+
+print_success "DNS A record configured for $FQDN -> $STATIC_IP"
 
 print_step "Creating DNS A record for $MAILBOX_FQDN..."
 
-# Start a new transaction for mailbox record
-gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME" 2>/dev/null || true
+# Clean up transaction file for next step
+rm -f transaction.yaml
 
-# Check if mailbox record already exists and remove it
-EXISTING_MAILBOX_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --format="value(rrdatas)" 2>/dev/null || true)
-if [ -n "$EXISTING_MAILBOX_RECORD" ]; then
-    print_warning "Removing existing A record for $MAILBOX_FQDN"
-    gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --ttl=300 "$EXISTING_MAILBOX_RECORD" 2>/dev/null || true
+# Start a new transaction for mailbox record
+if ! gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME"; then
+    print_error "Failed to start DNS transaction for mailbox. Trying direct creation..."
+    
+    gcloud dns record-sets create "${MAILBOX_FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" || \
+    gcloud dns record-sets update "${MAILBOX_FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP"
+else
+    # Check if mailbox record already exists and remove it
+    EXISTING_MAILBOX_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --format="value(rrdatas)" 2>/dev/null || true)
+    if [ -n "$EXISTING_MAILBOX_RECORD" ]; then
+        print_warning "Removing existing A record for $MAILBOX_FQDN"
+        gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --ttl=300 "$EXISTING_MAILBOX_RECORD"
+    fi
+
+    # Add the mailbox record
+    gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --ttl=300 "$STATIC_IP"
+
+    # Execute the transaction
+    if ! gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME"; then
+        print_error "DNS transaction failed for mailbox. Attempting direct creation..."
+        rm -f transaction.yaml
+        gcloud dns record-sets create "${MAILBOX_FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" || \
+        gcloud dns record-sets update "${MAILBOX_FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP"
+    fi
 fi
 
-# Add the mailbox record
-gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${MAILBOX_FQDN}." --type=A --ttl=300 "$STATIC_IP" 2>/dev/null || {
-    gcloud dns record-sets transaction abort --zone="$DNS_ZONE_NAME" 2>/dev/null || true
-    # Try direct creation
-    gcloud dns record-sets create "${MAILBOX_FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=300 --rrdatas="$STATIC_IP" 2>/dev/null || {
-        print_warning "Could not create A record for $MAILBOX_FQDN. It may already exist."
-    }
-}
-
-# Execute the transaction
-gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME" 2>/dev/null || true
-
-print_success "DNS A record created for $MAILBOX_FQDN -> $STATIC_IP"
+print_success "DNS A record configured for $MAILBOX_FQDN -> $STATIC_IP"
 
 print_step "Creating DNS MX record for $DOMAIN..."
 
-# Start a new transaction for MX record
-gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME" 2>/dev/null || true
+# Clean up transaction file
+rm -f transaction.yaml
 
-# Check if MX record already exists and remove it
-EXISTING_MX_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --format="value(rrdatas)" 2>/dev/null || true)
-if [ -n "$EXISTING_MX_RECORD" ]; then
-    print_warning "Removing existing MX record for $DOMAIN"
-    # MX records format: "PRIORITY HOSTNAME."
-    gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --ttl=300 "$EXISTING_MX_RECORD" 2>/dev/null || true
+# Start a new transaction for MX record
+if ! gcloud dns record-sets transaction start --zone="$DNS_ZONE_NAME"; then
+    print_error "Failed to start DNS transaction for MX. Trying direct creation..."
+    
+    gcloud dns record-sets create "${DOMAIN}." --zone="$DNS_ZONE_NAME" --type=MX --ttl=300 --rrdatas="10 ${FQDN}." || \
+    gcloud dns record-sets update "${DOMAIN}." --zone="$DNS_ZONE_NAME" --type=MX --ttl=300 --rrdatas="10 ${FQDN}."
+else
+    # Check if MX record already exists and remove it
+    EXISTING_MX_RECORD=$(gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --format="value(rrdatas)" 2>/dev/null || true)
+    if [ -n "$EXISTING_MX_RECORD" ]; then
+        print_warning "Removing existing MX record for $DOMAIN"
+        gcloud dns record-sets transaction remove --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --ttl=300 "$EXISTING_MX_RECORD"
+    fi
+
+    # Add the MX record
+    gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --ttl=300 "10 ${FQDN}."
+
+    # Execute the transaction
+    if ! gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME"; then
+        print_error "DNS transaction failed for MX. Attempting direct creation..."
+        rm -f transaction.yaml
+        gcloud dns record-sets create "${DOMAIN}." --zone="$DNS_ZONE_NAME" --type=MX --ttl=300 --rrdatas="10 ${FQDN}." || \
+        gcloud dns record-sets update "${DOMAIN}." --zone="$DNS_ZONE_NAME" --type=MX --ttl=300 --rrdatas="10 ${FQDN}."
+    fi
 fi
 
-# Add the MX record
-gcloud dns record-sets transaction add --zone="$DNS_ZONE_NAME" --name="${DOMAIN}." --type=MX --ttl=300 "10 ${FQDN}." 2>/dev/null || {
-    gcloud dns record-sets transaction abort --zone="$DNS_ZONE_NAME" 2>/dev/null || true
-    # Try direct creation
-    gcloud dns record-sets create "${DOMAIN}." --zone="$DNS_ZONE_NAME" --type=MX --ttl=300 --rrdatas="10 ${FQDN}." 2>/dev/null || {
-        print_warning "Could not create MX record for $DOMAIN. It may already exist."
-    }
-}
-
-# Execute the transaction
-gcloud dns record-sets transaction execute --zone="$DNS_ZONE_NAME" 2>/dev/null || true
-
-print_success "DNS MX record created for $DOMAIN -> 10 $FQDN"
+print_success "DNS MX record configured for $DOMAIN -> 10 $FQDN"
 
 # ------------------------------------------------------------------------------
 # STEP 10: RUN MAIL SERVER SETUP (if not skipping)
